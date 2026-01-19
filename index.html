@@ -1,0 +1,618 @@
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { Settings, Info, Zap, Calculator, Rotate3D, MousePointer2 } from 'lucide-react';
+
+// Declare THREE on window to avoid TypeScript errors since we load it from CDN
+declare global {
+  interface Window {
+    THREE: any;
+  }
+}
+
+// --- Helper Functions ---
+
+/**
+ * Converts a wavelength (nm) to an approximate RGBA color string.
+ */
+function wavelengthToColor(wavelength: number): string {
+  let r, g, b, alpha;
+  if (wavelength >= 380 && wavelength < 440) {
+    r = -(wavelength - 440) / (440 - 380);
+    g = 0.0;
+    b = 1.0;
+  } else if (wavelength >= 440 && wavelength < 490) {
+    r = 0.0;
+    g = (wavelength - 440) / (490 - 440);
+    b = 1.0;
+  } else if (wavelength >= 490 && wavelength < 510) {
+    r = 0.0;
+    g = 1.0;
+    b = -(wavelength - 510) / (510 - 490);
+  } else if (wavelength >= 510 && wavelength < 580) {
+    r = (wavelength - 510) / (580 - 510);
+    g = 1.0;
+    b = 0.0;
+  } else if (wavelength >= 580 && wavelength < 645) {
+    r = 1.0;
+    g = -(wavelength - 645) / (645 - 580);
+    b = 0.0;
+  } else if (wavelength >= 645 && wavelength <= 750) {
+    r = 1.0;
+    g = 0.0;
+    b = 0.0;
+  } else {
+    return 'rgba(0,0,0,0)'; 
+  }
+  
+  if (wavelength > 700) {
+    alpha = 0.3 + 0.7 * (750 - wavelength) / (750 - 700);
+  } else if (wavelength < 420) {
+    alpha = 0.3 + 0.7 * (wavelength - 380) / (420 - 380);
+  } else {
+    alpha = 1.0;
+  }
+
+  const R = Math.floor(r * 255);
+  const G = Math.floor(g * 255);
+  const B = Math.floor(b * 255);
+
+  return `rgba(${R}, ${G}, ${B}, ${alpha})`;
+}
+
+// --- Three.js Component ---
+
+const ThreeScene = ({ wavelength, linesPerMm, distance, orders }: { wavelength: number, linesPerMm: number, distance: number, orders: any[] }) => {
+  const mountRef = useRef<HTMLDivElement>(null);
+  // FIX: useRef returns a single object {current: value}, not an array [value, setter]
+  const isThreeLoaded = useRef<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
+  // Force a re-render when script loads so we can remove the "Loading" text
+  const [, setForceUpdate] = useState(0);
+
+  // Scene references to update without re-creating
+  const sceneRef = useRef<any>(null);
+  const rendererRef = useRef<any>(null);
+  const cameraRef = useRef<any>(null);
+  const raysGroupRef = useRef<any>(null);
+  const spotsGroupRef = useRef<any>(null);
+  const screenMeshRef = useRef<any>(null);
+  const gratingMeshRef = useRef<any>(null);
+  const laserBeamRef = useRef<any>(null);
+
+  // Mouse interaction state
+  const isDragging = useRef(false);
+  const previousMouse = useRef({ x: 0, y: 0 });
+  const cameraAngle = useRef({ theta: 0.5, phi: 0.8, radius: 4 }); 
+
+  useEffect(() => {
+    // 1. Load Three.js
+    if (!window.THREE) {
+      const script = document.createElement('script');
+      script.src = 'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js';
+      script.async = true;
+      script.onload = () => {
+        isThreeLoaded.current = true;
+        setForceUpdate(n => n + 1); // Trigger re-render to hide loading text
+        initThree();
+      };
+      script.onerror = () => setError("Failed to load 3D engine.");
+      document.body.appendChild(script);
+    } else {
+      isThreeLoaded.current = true;
+      initThree();
+    }
+
+    // Cleanup
+    return () => {
+      if (rendererRef.current && mountRef.current) {
+        // Check if mountRef.current still has the child before removing
+        if (mountRef.current.contains(rendererRef.current.domElement)) {
+            mountRef.current.removeChild(rendererRef.current.domElement);
+        }
+        rendererRef.current.dispose();
+      }
+    };
+  }, []);
+
+  // Initialize Scene
+  const initThree = () => {
+    if (!mountRef.current || !window.THREE) return;
+
+    const THREE = window.THREE;
+    const width = mountRef.current.clientWidth;
+    const height = mountRef.current.clientHeight;
+
+    // Scene
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0f172a); // Slate-900 match
+    scene.fog = new THREE.Fog(0x0f172a, 5, 15);
+    sceneRef.current = scene;
+
+    // Camera
+    const camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 100);
+    cameraRef.current = camera;
+    updateCameraPosition();
+
+    // Renderer
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(width, height);
+    renderer.setPixelRatio(window.devicePixelRatio);
+    mountRef.current.appendChild(renderer.domElement);
+    rendererRef.current = renderer;
+
+    // Lights
+    const ambientLight = new THREE.AmbientLight(0xffffff, 0.2);
+    scene.add(ambientLight);
+    const pointLight = new THREE.PointLight(0xffffff, 0.8);
+    pointLight.position.set(2, 5, 2);
+    scene.add(pointLight);
+
+    // --- Static Objects ---
+
+    // Floor Grid
+    const gridHelper = new THREE.GridHelper(10, 20, 0x334155, 0x1e293b);
+    gridHelper.position.y = -1;
+    scene.add(gridHelper);
+
+    // Laser Housing (at z = -0.5, representing source)
+    const laserGeometry = new THREE.BoxGeometry(0.4, 0.2, 0.6);
+    const laserMaterial = new THREE.MeshStandardMaterial({ color: 0x333333, roughness: 0.3 });
+    const laserHousing = new THREE.Mesh(laserGeometry, laserMaterial);
+    laserHousing.position.set(0, 0, -0.5);
+    scene.add(laserHousing);
+
+    // Grating Holder (at z = 0)
+    const frameGeo = new THREE.BoxGeometry(1.2, 1.2, 0.1);
+    const frameMat = new THREE.MeshStandardMaterial({ color: 0x475569 });
+    const frame = new THREE.Mesh(frameGeo, frameMat);
+    // Create hole for grating using a simple inner plane
+    const gratingGeo = new THREE.PlaneGeometry(0.8, 0.8);
+    const gratingMat = new THREE.MeshBasicMaterial({ 
+      color: 0xffffff, 
+      transparent: true, 
+      opacity: 0.2, 
+      side: THREE.DoubleSide 
+    });
+    const gratingLines = new THREE.Mesh(gratingGeo, gratingMat);
+    gratingLines.position.z = 0.06;
+    frame.add(gratingLines);
+    frame.position.set(0, 0, 0);
+    scene.add(frame);
+    gratingMeshRef.current = gratingLines;
+
+    // The Screen (at variable z = distance)
+    const screenGeo = new THREE.PlaneGeometry(6, 3); // Large screen
+    const screenMat = new THREE.MeshStandardMaterial({ 
+      color: 0x1e293b, 
+      side: THREE.DoubleSide,
+      roughness: 0.9
+    });
+    const screen = new THREE.Mesh(screenGeo, screenMat);
+    scene.add(screen);
+    screenMeshRef.current = screen;
+
+    // Groups for dynamic rays
+    const raysGroup = new THREE.Group();
+    scene.add(raysGroup);
+    raysGroupRef.current = raysGroup;
+
+    const spotsGroup = new THREE.Group();
+    screen.add(spotsGroup); // Add spots as children of screen so they move with it
+    spotsGroupRef.current = spotsGroup;
+
+    // Incident Beam (Laser to Grating)
+    const beamGeo = new THREE.CylinderGeometry(0.02, 0.02, 1, 8);
+    beamGeo.rotateX(Math.PI / 2); // Align with Z
+    beamGeo.translate(0, 0, -0.5); // Move so one end is at 0,0,0
+    const beamMat = new THREE.MeshBasicMaterial({ color: 0xff0000, transparent: true, opacity: 0.8 });
+    const incidentBeam = new THREE.Mesh(beamGeo, beamMat);
+    incidentBeam.position.set(0, 0, 0.5); // Start at laser, end at grating
+    scene.add(incidentBeam);
+    laserBeamRef.current = incidentBeam;
+
+    // Animation Loop
+    const animate = () => {
+      requestAnimationFrame(animate);
+      if (rendererRef.current && sceneRef.current && cameraRef.current) {
+        rendererRef.current.render(sceneRef.current, cameraRef.current);
+      }
+    };
+    animate();
+
+    // Resize Handler
+    const handleResize = () => {
+        if (!mountRef.current || !cameraRef.current || !rendererRef.current) return;
+        const w = mountRef.current.clientWidth;
+        const h = mountRef.current.clientHeight;
+        cameraRef.current.aspect = w / h;
+        cameraRef.current.updateProjectionMatrix();
+        rendererRef.current.setSize(w, h);
+    };
+    window.addEventListener('resize', handleResize);
+
+    return () => window.removeEventListener('resize', handleResize);
+  };
+
+  // --- Interaction Handlers ---
+
+  const handleMouseDown = (e: React.MouseEvent) => {
+    isDragging.current = true;
+    previousMouse.current = { x: e.clientX, y: e.clientY };
+  };
+
+  const handleMouseMove = (e: React.MouseEvent) => {
+    if (!isDragging.current) return;
+    const deltaX = e.clientX - previousMouse.current.x;
+    const deltaY = e.clientY - previousMouse.current.y;
+    
+    cameraAngle.current.theta -= deltaX * 0.01;
+    cameraAngle.current.phi -= deltaY * 0.01;
+    
+    // Clamp vertical angle
+    cameraAngle.current.phi = Math.max(0.1, Math.min(Math.PI / 2 - 0.1, cameraAngle.current.phi));
+
+    previousMouse.current = { x: e.clientX, y: e.clientY };
+    updateCameraPosition();
+  };
+
+  const handleMouseUp = () => {
+    isDragging.current = false;
+  };
+
+  const updateCameraPosition = () => {
+    if (!cameraRef.current) return;
+    const { theta, phi, radius } = cameraAngle.current;
+    
+    const x = radius * Math.sin(phi) * Math.sin(theta);
+    const y = radius * Math.cos(phi);
+    const z = radius * Math.sin(phi) * Math.cos(theta);
+
+    // Offset lookAt to roughly the middle of the apparatus (between grating and screen)
+    // We approximate the middle as z = 1 for viewing comfort
+    cameraRef.current.position.set(x, y, z + 1);
+    cameraRef.current.lookAt(0, 0, distance / 2); // Look at center of experiment
+  };
+
+  // --- Updates ---
+
+  useEffect(() => {
+    if (!sceneRef.current || !window.THREE) return;
+    const THREE = window.THREE;
+
+    // 1. Update Screen Position
+    if (screenMeshRef.current) {
+        screenMeshRef.current.position.set(0, 0, distance);
+    }
+
+    // 2. Update Laser Color
+    const colorStr = wavelengthToColor(wavelength);
+    // Parse rgba to hex for Three.js (Three mostly ignores alpha in standard materials unless set transparent)
+    // We'll trust Three's string parser or manually convert
+    // Creating a color object:
+    const colorObj = new THREE.Color(colorStr.replace(/rgba?\(([^)]+)\)/, 'rgb($1)'));
+    
+    if (laserBeamRef.current) {
+        laserBeamRef.current.material.color = colorObj;
+        // Extend incident beam from laser housing to grating
+        // Logic: Incident beam is fixed from z=-0.5 to 0. It stays static red? No, match laser.
+        laserBeamRef.current.material.color = colorObj;
+    }
+
+    // 3. Clear old dynamic elements
+    while(raysGroupRef.current.children.length > 0){ 
+        raysGroupRef.current.remove(raysGroupRef.current.children[0]); 
+    }
+    while(spotsGroupRef.current.children.length > 0){ 
+        spotsGroupRef.current.remove(spotsGroupRef.current.children[0]); 
+    }
+
+    // 4. Generate Diffracted Rays and Spots
+    orders.forEach(order => {
+        // --- The Ray ---
+        // Start (0,0,0) -> End (x, 0, L)
+        // x = L * tan(theta)
+        // Vector: (x, 0, L)
+        const x = order.positionY; // My code called it positionY in 2D, here it's X axis
+        const z = distance;
+        
+        // Calculate length of the ray
+        const len = Math.sqrt(x*x + z*z);
+        
+        // Create cylinder
+        const rayGeo = new THREE.CylinderGeometry(0.01, 0.01, len, 8);
+        rayGeo.rotateX(-Math.PI / 2); // Align with Z initially
+        rayGeo.translate(0, 0, len/2); // Move so start is at 0,0,0
+        
+        const rayMat = new THREE.MeshBasicMaterial({ 
+            color: colorObj, 
+            transparent: true, 
+            opacity: Math.max(0.1, 0.6 * order.intensity) 
+        });
+        const rayMesh = new THREE.Mesh(rayGeo, rayMat);
+        
+        // Rotate ray to point to destination
+        // The angle is order.thetaRad around the Y axis
+        rayMesh.rotation.y = -order.thetaRad; // Negative because Three.js coords might differ slightly in sign convention
+        
+        raysGroupRef.current.add(rayMesh);
+
+        // --- The Spot on Screen ---
+        // We add spots as children of the screen, so coordinates are local to the screen
+        // Screen is at z=distance. Local 0,0,0 is the center of the screen.
+        // x is horizontal offset.
+        
+        const spotSize = 0.1 * order.intensity + 0.05;
+        const spotGeo = new THREE.SphereGeometry(spotSize, 16, 16);
+        const spotMat = new THREE.MeshBasicMaterial({ 
+            color: colorObj,
+            transparent: true,
+            opacity: 0.9 
+        });
+        const spotMesh = new THREE.Mesh(spotGeo, spotMat);
+        
+        // Position relative to screen center
+        // Note: In Three.js, if we look down -Z, X is right.
+        // My math: positionY was the lateral distance.
+        spotMesh.position.set(x, 0, 0.05); // Slightly in front of screen
+        
+        // Add a glow sprite for bloom effect
+        const spriteMat = new THREE.SpriteMaterial({ 
+            map: getGlowTexture(), 
+            color: colorObj, 
+            transparent: true, 
+            blending: THREE.AdditiveBlending 
+        });
+        const sprite = new THREE.Sprite(spriteMat);
+        sprite.scale.set(spotSize * 4, spotSize * 4, 1);
+        sprite.position.set(x, 0, 0.06);
+
+        spotsGroupRef.current.add(spotMesh);
+        spotsGroupRef.current.add(sprite);
+    });
+
+    // Update Camera LookAt just in case distance changed drastically
+    updateCameraPosition();
+
+  }, [wavelength, linesPerMm, distance, orders]); // Re-run when physics vars change
+
+  // Texture generator for glow
+  const getGlowTexture = () => {
+      // Memoize this in a real app, but for now create once or check simple cache
+      if (window.THREE._glowTexture) return window.THREE._glowTexture;
+      
+      const canvas = document.createElement('canvas');
+      canvas.width = 32;
+      canvas.height = 32;
+      const context = canvas.getContext('2d');
+      if (context) {
+        const gradient = context.createRadialGradient(16, 16, 0, 16, 16, 16);
+        gradient.addColorStop(0, 'rgba(255,255,255,1)');
+        gradient.addColorStop(0.2, 'rgba(255,255,255,0.8)');
+        gradient.addColorStop(0.5, 'rgba(255,255,255,0.2)');
+        gradient.addColorStop(1, 'rgba(0,0,0,0)');
+        context.fillStyle = gradient;
+        context.fillRect(0, 0, 32, 32);
+      }
+      const texture = new window.THREE.CanvasTexture(canvas);
+      window.THREE._glowTexture = texture;
+      return texture;
+  };
+
+  return (
+    <div 
+        ref={mountRef} 
+        className="w-full h-[500px] bg-slate-950 rounded-xl overflow-hidden shadow-2xl relative cursor-move border border-slate-700"
+        onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMove}
+        onMouseUp={handleMouseUp}
+        onMouseLeave={handleMouseUp}
+    >
+        {!isThreeLoaded.current && !error && (
+            <div className="absolute inset-0 flex items-center justify-center text-blue-400">
+                Loading 3D Engine...
+            </div>
+        )}
+        {error && (
+            <div className="absolute inset-0 flex items-center justify-center text-red-400">
+                {error}
+            </div>
+        )}
+        <div className="absolute bottom-4 left-4 bg-slate-900/80 p-2 rounded text-xs text-slate-400 pointer-events-none select-none flex items-center gap-2">
+            <Rotate3D className="w-4 h-4" /> Drag to Rotate View
+        </div>
+        <div className="absolute bottom-4 right-4 bg-slate-900/80 p-2 rounded text-xs text-slate-400 pointer-events-none select-none">
+            Screen Distance: {distance.toFixed(2)}m
+        </div>
+    </div>
+  );
+};
+
+
+// --- Main App Component ---
+
+const App = () => {
+  // --- State ---
+  const [wavelength, setWavelength] = useState<number>(632); // nm (He-Ne laser red)
+  const [linesPerMm, setLinesPerMm] = useState<number>(300); // Lines per mm
+  const [distance, setDistance] = useState<number>(1.0); // Meters
+  
+  // --- Calculations ---
+  
+  // Grating spacing (d) in meters
+  // d = 1mm / N = 1e-3 / N
+  const d = useMemo(() => 1e-3 / linesPerMm, [linesPerMm]);
+
+  // Wavelength in meters
+  const lambda = useMemo(() => wavelength * 1e-9, [wavelength]);
+
+  // Max order possible: sin(theta) <= 1  => n * lambda / d <= 1 => n <= d / lambda
+  const maxOrder = useMemo(() => Math.floor(d / lambda), [d, lambda]);
+
+  // Calculate data for each order
+  const orders = useMemo(() => {
+    const calculatedOrders = [];
+    for (let n = -maxOrder; n <= maxOrder; n++) {
+      const sinTheta = (n * lambda) / d;
+      // Clamp for floating point errors near 1
+      if (Math.abs(sinTheta) > 1) continue;
+      
+      const thetaRad = Math.asin(sinTheta);
+      const thetaDeg = (thetaRad * 180) / Math.PI;
+      const positionY = distance * Math.tan(thetaRad); // lateral distance
+
+      calculatedOrders.push({
+        n,
+        thetaRad,
+        thetaDeg,
+        positionY, 
+        intensity: n === 0 ? 1 : Math.max(0.1, 1 / (Math.abs(n) * 2)) 
+      });
+    }
+    return calculatedOrders;
+  }, [maxOrder, lambda, d, distance]);
+
+  const laserColor = wavelengthToColor(wavelength);
+
+  return (
+    <div className="min-h-screen bg-slate-900 text-slate-100 font-sans p-4 md:p-8 flex flex-col">
+      
+      {/* Header */}
+      <header className="mb-8 border-b border-slate-700 pb-4">
+        <h1 className="text-3xl font-bold text-transparent bg-clip-text bg-gradient-to-r from-blue-400 to-purple-400 flex items-center gap-3">
+          <Zap className="text-yellow-400" fill="currentColor" />
+          Diffraction Grating Lab 3D
+        </h1>
+        <p className="text-slate-400 mt-2">
+          Year 12 Physics: Interactive 3D visualization of wave interference.
+        </p>
+      </header>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 flex-grow">
+        
+        {/* LEFT COLUMN: Controls */}
+        <div className="lg:col-span-3 space-y-6 bg-slate-800 p-6 rounded-xl shadow-lg border border-slate-700 h-fit">
+          <h2 className="text-xl font-semibold flex items-center gap-2 mb-4">
+            <Settings className="w-5 h-5" /> Variables
+          </h2>
+
+          {/* Wavelength Slider */}
+          <div className="space-y-2">
+            <div className="flex justify-between items-center">
+              <label className="text-sm font-medium text-slate-300">Laser Wavelength (<span style={{color: laserColor}}>{Math.round(wavelength)} nm</span>)</label>
+            </div>
+            <input
+              type="range"
+              min="380"
+              max="750"
+              step="1"
+              value={wavelength}
+              onChange={(e) => setWavelength(Number(e.target.value))}
+              className="w-full h-2 bg-slate-600 rounded-lg appearance-none cursor-pointer accent-blue-500"
+              style={{
+                backgroundImage: 'linear-gradient(to right, #4b0082, #0000ff, #00ff00, #ffff00, #ff7f00, #ff0000)'
+              }}
+            />
+            <div className="flex justify-between text-xs text-slate-500">
+              <span>UV</span>
+              <span>IR</span>
+            </div>
+          </div>
+
+          {/* Slit Density Slider */}
+          <div className="space-y-2">
+            <div className="flex justify-between items-center">
+              <label className="text-sm font-medium text-slate-300">Grating Density (N)</label>
+              <span className="text-blue-300 bg-blue-900/30 px-2 py-1 rounded text-xs font-mono">{linesPerMm} lines/mm</span>
+            </div>
+            <input
+              type="range"
+              min="100"
+              max="1000"
+              step="50"
+              value={linesPerMm}
+              onChange={(e) => setLinesPerMm(Number(e.target.value))}
+              className="w-full h-2 bg-slate-600 rounded-lg appearance-none cursor-pointer accent-blue-500"
+            />
+            <p className="text-xs text-slate-500">
+              Slit spacing, d = {(d * 1e6).toFixed(2)} µm
+            </p>
+          </div>
+
+          {/* Distance Slider */}
+          <div className="space-y-2">
+            <div className="flex justify-between items-center">
+              <label className="text-sm font-medium text-slate-300">Screen Distance (L)</label>
+              <span className="text-blue-300 bg-blue-900/30 px-2 py-1 rounded text-xs font-mono">{distance.toFixed(2)} m</span>
+            </div>
+            <input
+              type="range"
+              min="0.5"
+              max="5.0"
+              step="0.1"
+              value={distance}
+              onChange={(e) => setDistance(Number(e.target.value))}
+              className="w-full h-2 bg-slate-600 rounded-lg appearance-none cursor-pointer accent-blue-500"
+            />
+          </div>
+
+          {/* Formula Card */}
+          <div className="bg-slate-900/50 p-4 rounded-lg border border-slate-700 mt-4">
+            <h3 className="text-sm font-semibold text-slate-400 mb-2 flex gap-2 items-center">
+              <Calculator className="w-4 h-4"/> The Equation
+            </h3>
+            <div className="text-center font-serif text-xl my-2 text-white">
+              nλ = d sin(θ)
+            </div>
+            <div className="text-xs text-slate-400 space-y-1">
+              <div className="flex justify-between"><span>n</span> <span>Order number (0, 1, 2...)</span></div>
+              <div className="flex justify-between"><span>λ</span> <span>Wavelength (m)</span></div>
+              <div className="flex justify-between"><span>d</span> <span>Slit spacing (m)</span></div>
+              <div className="flex justify-between"><span>θ</span> <span>Angle to maxima</span></div>
+            </div>
+          </div>
+        </div>
+
+        {/* CENTER/RIGHT COLUMN: Visualizations */}
+        <div className="lg:col-span-9 space-y-6 flex flex-col">
+          
+          {/* 3D Viewport */}
+          <ThreeScene 
+            wavelength={wavelength} 
+            linesPerMm={linesPerMm} 
+            distance={distance} 
+            orders={orders} 
+          />
+
+          {/* Data Table */}
+          <div className="bg-slate-800 rounded-xl p-4 border border-slate-700 overflow-x-auto shadow-lg">
+            <h3 className="text-sm font-bold text-slate-300 mb-3 flex items-center gap-2">
+              <Info className="w-4 h-4"/> Quantitative Data
+            </h3>
+            <table className="w-full text-sm text-left text-slate-400">
+              <thead className="text-xs text-slate-500 uppercase bg-slate-900/50">
+                <tr>
+                  <th className="px-4 py-2">Order (n)</th>
+                  <th className="px-4 py-2">Angle (θ)</th>
+                  <th className="px-4 py-2">Distance from Central Max (x)</th>
+                  <th className="px-4 py-2">Calc check (nλ/d)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {orders.filter(o => o.n >= 0).map((order) => (
+                  <tr key={order.n} className="border-b border-slate-700 hover:bg-slate-700/30">
+                    <td className="px-4 py-2 font-medium text-slate-200">{order.n}</td>
+                    <td className="px-4 py-2">{order.thetaDeg.toFixed(2)}°</td>
+                    <td className="px-4 py-2 text-blue-300">{(order.positionY).toFixed(3)} m</td>
+                    <td className="px-4 py-2 font-mono text-xs">{(Math.sin(order.thetaRad)).toFixed(4)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default App;
